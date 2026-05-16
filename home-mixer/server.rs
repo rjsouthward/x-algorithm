@@ -1,3 +1,18 @@
+// Home Mixer — orchestration layer for the productive-surprise news feed.
+//
+// Pipeline stages (see README §Pipeline Stages):
+//   QueryHydrators → Sources (Ledger + Atlas Retrieval) → Hydrators →
+//   Filters → Scorers (Atlas 4-head → weighted → session reranker → diversity) →
+//   Selector → Post-selection filters → Side effects
+//
+// Proto surface inherited from xAI upstream; ForYouFeed/ScoredPosts endpoints
+// are wire-compatible. Financial domain context flows through ScoredPostsQuery
+// fields (portfolio state, query trajectory, session graph) added via feature
+// switches rather than proto changes during the initial migration.
+//
+// TODO(deploy): Wire portfolio state (Π_u^t) and query trajectory (Q_u^{≤t})
+// into QueryBuilder.build() from the feature store. See DEPLOY.md §Feature Store.
+
 use crate::candidate_pipeline::for_you_candidate_pipeline::ForYouCandidatePipeline;
 use crate::candidate_pipeline::phoenix_candidate_pipeline::PhoenixCandidatePipeline;
 use crate::clients::gizmoduck_client::{

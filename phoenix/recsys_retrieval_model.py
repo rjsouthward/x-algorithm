@@ -36,7 +36,7 @@ INF = 1e12
 
 
 class RetrievalOutput(NamedTuple):
-    """Output of the retrieval model."""
+    """Output of the Atlas retrieval model."""
 
     user_representation: jax.Array
     top_k_indices: jax.Array
@@ -45,51 +45,45 @@ class RetrievalOutput(NamedTuple):
 
 @dataclass
 class CandidateTower(hk.Module):
-    """Candidate tower that projects post+author embeddings to a shared embedding space.
-
-    This tower takes the concatenated embeddings of a post and its author,
-    and projects them to a normalized representation suitable for similarity search.
+    """Candidate tower that projects item+source embeddings to a shared embedding space.
 
     Supports two modes:
     - enable_linear_proj=True: Two-layer MLP (SiLU) projection followed by L2 normalization.
-    - enable_linear_proj=False: Simple mean pooling across hash embeddings followed by
-      L2 normalization. More parameter-efficient but less expressive.
+    - enable_linear_proj=False: Simple mean pooling across hash embeddings followed by L2 norm.
     """
 
     emb_size: int
     enable_linear_proj: bool = True
     name: Optional[str] = None
 
-    def __call__(self, post_author_embedding: jax.Array) -> jax.Array:
-        """Project post+author embeddings to normalized representation.
+    def __call__(self, item_source_embedding: jax.Array) -> jax.Array:
+        """Project item+source embeddings to normalized representation.
 
         Args:
-            post_author_embedding: Concatenated post and author embeddings
-                Shape: [B, C, num_hashes, D] or [B, num_hashes, D]
+            item_source_embedding: [B, C, num_hashes, D] or [B, num_hashes, D]
 
         Returns:
-            Normalized candidate representation
-                Shape: [B, C, D] or [B, D]
+            Normalized candidate representation: [B, C, D] or [B, D]
         """
         if not self.enable_linear_proj:
-            candidate_representation = jnp.mean(post_author_embedding, axis=-2)
+            candidate_representation = jnp.mean(item_source_embedding, axis=-2)
             candidate_norm_sq = jnp.sum(candidate_representation**2, axis=-1, keepdims=True)
             candidate_norm = jnp.sqrt(jnp.maximum(candidate_norm_sq, EPS))
             candidate_representation = candidate_representation / candidate_norm
-            return candidate_representation.astype(post_author_embedding.dtype)
+            return candidate_representation.astype(item_source_embedding.dtype)
 
-        if len(post_author_embedding.shape) == 4:
-            B, C, _, _ = post_author_embedding.shape
-            post_author_embedding = jnp.reshape(post_author_embedding, (B, C, -1))
+        if len(item_source_embedding.shape) == 4:
+            B, C, _, _ = item_source_embedding.shape
+            item_source_embedding = jnp.reshape(item_source_embedding, (B, C, -1))
         else:
-            B, _, _ = post_author_embedding.shape
-            post_author_embedding = jnp.reshape(post_author_embedding, (B, -1))
+            B, _, _ = item_source_embedding.shape
+            item_source_embedding = jnp.reshape(item_source_embedding, (B, -1))
 
         embed_init = hk.initializers.VarianceScaling(1.0, mode="fan_out")
 
         proj_1 = hk.get_parameter(
             "candidate_tower_projection_1",
-            [post_author_embedding.shape[-1], self.emb_size * 2],
+            [item_source_embedding.shape[-1], self.emb_size * 2],
             dtype=jnp.float32,
             init=embed_init,
         )
@@ -101,7 +95,7 @@ class CandidateTower(hk.Module):
             init=embed_init,
         )
 
-        hidden = jnp.dot(post_author_embedding.astype(proj_1.dtype), proj_1)
+        hidden = jnp.dot(item_source_embedding.astype(proj_1.dtype), proj_1)
         hidden = jax.nn.silu(hidden)
         candidate_embeddings = jnp.dot(hidden.astype(proj_2.dtype), proj_2)
 
@@ -109,15 +103,16 @@ class CandidateTower(hk.Module):
         candidate_norm = jnp.sqrt(jnp.maximum(candidate_norm_sq, EPS))
         candidate_representation = candidate_embeddings / candidate_norm
 
-        return candidate_representation.astype(post_author_embedding.dtype)
+        return candidate_representation.astype(item_source_embedding.dtype)
 
 
 @dataclass
-class PhoenixRetrievalModelConfig:
-    """Configuration for the Phoenix Retrieval Model.
+class AtlasRetrievalModelConfig:
+    """Configuration for the Atlas Retrieval Model.
 
-    This model uses the same transformer architecture as the Phoenix ranker
-    for encoding user representations.
+    Encodes user state → query vector, then retrieves top-N semantically related
+    news items from the global corpus that are not already in Ledger's
+    holdings-relevant set.
     """
 
     model: TransformerConfig
@@ -146,38 +141,40 @@ class PhoenixRetrievalModelConfig:
 
     def make(self):
         if not self._initialized:
-            logger.warning(f"PhoenixRetrievalModel {self.name} is not initialized. Initializing.")
+            logger.warning(
+                f"AtlasRetrievalModel {self.name} is not initialized. Initializing."
+            )
             self.initialize()
 
-        return PhoenixRetrievalModel(
+        return AtlasRetrievalModel(
             model=self.model.make(),
             config=self,
             fprop_dtype=self.fprop_dtype,
         )
 
 
+# Backward-compat alias.
+PhoenixRetrievalModelConfig = AtlasRetrievalModelConfig
+
+
 @dataclass
-class PhoenixRetrievalModel(hk.Module):
-    """A two-tower retrieval model using the Phoenix transformer for user encoding.
+class AtlasRetrievalModel(hk.Module):
+    """Two-tower retrieval model for market-wide news discovery.
 
-    This model implements the two-tower architecture for efficient retrieval:
-    - User Tower: Encodes user features + history using the Phoenix transformer
-    - Candidate Tower: Projects candidate embeddings to a shared space
+    User Tower: encodes (action history, portfolio state) via the Atlas transformer.
+    Candidate Tower: projects item+source embeddings to the shared space.
 
-    The user and candidate representations are L2-normalized, enabling efficient
-    approximate nearest neighbor (ANN) search using dot product similarity.
+    L2-normalized representations enable efficient ANN search (dot product similarity).
+    Retrieved items form the "market-wide" candidate set that complements
+    Ledger's holdings-relevant candidates.
     """
 
     model: Transformer
-    config: PhoenixRetrievalModelConfig
+    config: AtlasRetrievalModelConfig
     fprop_dtype: Any = jnp.bfloat16
     name: Optional[str] = None
 
-    def _get_action_embeddings(
-        self,
-        actions: jax.Array,
-    ) -> jax.Array:
-        """Convert multi-hot action vectors to embeddings."""
+    def _get_action_embeddings(self, actions: jax.Array) -> jax.Array:
         config = self.config
         _, _, num_actions = actions.shape
         D = config.emb_size
@@ -205,7 +202,6 @@ class PhoenixRetrievalModel(hk.Module):
         emb_size: int,
         name: str,
     ) -> jax.Array:
-        """Convert single-hot indices to embeddings via lookup table."""
         embed_init = hk.initializers.VarianceScaling(1.0, mode="fan_out")
         embedding_table = hk.get_parameter(
             name,
@@ -223,18 +219,15 @@ class PhoenixRetrievalModel(hk.Module):
         batch: RecsysBatch,
         recsys_embeddings: RecsysEmbeddings,
     ) -> Tuple[jax.Array, jax.Array]:
-        """Build user representation from user features and history.
-
-        Uses the Phoenix transformer to encode user + history embeddings
-        into a single user representation vector.
+        """Encode user action history into an L2-normalized query vector for ANN retrieval.
 
         Args:
-            batch: RecsysBatch containing hashes, actions, product surfaces
-            recsys_embeddings: RecsysEmbeddings containing pre-looked-up embeddings
+            batch: RecsysBatch with user/history hashes and actions
+            recsys_embeddings: pre-looked-up embedding tensors
 
         Returns:
-            user_representation: L2-normalized user embedding [B, D]
-            user_norm: Pre-normalization L2 norm [B, 1]
+            user_representation: L2-normalized [B, D]
+            user_norm: pre-normalization L2 norm [B, 1]
         """
         config = self.config
         hash_config = config.hash_config
@@ -278,10 +271,10 @@ class PhoenixRetrievalModel(hk.Module):
 
         user_outputs = model_output.embeddings
 
-        mask_float = padding_mask.astype(jnp.float32)[:, :, None]  # [B, T, 1]
+        mask_float = padding_mask.astype(jnp.float32)[:, :, None]
         user_embeddings_masked = user_outputs * mask_float
-        user_embedding_sum = jnp.sum(user_embeddings_masked, axis=1)  # [B, D]
-        mask_sum = jnp.sum(mask_float, axis=1)  # [B, 1]
+        user_embedding_sum = jnp.sum(user_embeddings_masked, axis=1)
+        mask_sum = jnp.sum(mask_float, axis=1)
         user_representation = user_embedding_sum / jnp.maximum(mask_sum, 1.0)
 
         user_norm_sq = jnp.sum(user_representation**2, axis=-1, keepdims=True)
@@ -295,25 +288,22 @@ class PhoenixRetrievalModel(hk.Module):
         batch: RecsysBatch,
         recsys_embeddings: RecsysEmbeddings,
     ) -> Tuple[jax.Array, jax.Array]:
-        """Build candidate (item) representations.
-
-        Projects post + author embeddings to a shared embedding space
-        using the candidate tower.
+        """Project item + source embeddings to the shared retrieval space.
 
         Args:
-            batch: RecsysBatch containing candidate hashes
-            recsys_embeddings: RecsysEmbeddings containing pre-looked-up embeddings
+            batch: RecsysBatch with candidate hashes
+            recsys_embeddings: pre-looked-up embeddings
 
         Returns:
-            candidate_representation: L2-normalized candidate embeddings [B, C, D]
-            candidate_padding_mask: Valid candidate mask [B, C]
+            candidate_representation: L2-normalized [B, C, D]
+            candidate_padding_mask: [B, C]
         """
         config = self.config
 
         candidate_post_embeddings = recsys_embeddings.candidate_post_embeddings
         candidate_author_embeddings = recsys_embeddings.candidate_author_embeddings
 
-        post_author_embedding = jnp.concatenate(
+        item_source_embedding = jnp.concatenate(
             [candidate_post_embeddings, candidate_author_embeddings], axis=2
         )
 
@@ -321,7 +311,7 @@ class PhoenixRetrievalModel(hk.Module):
             emb_size=config.emb_size,
             enable_linear_proj=config.enable_linear_proj,
         )
-        candidate_representation = candidate_tower(post_author_embedding)
+        candidate_representation = candidate_tower(item_source_embedding)
 
         candidate_padding_mask = (batch.candidate_post_hashes[:, :, 0] != 0).astype(jnp.bool_)  # type: ignore
 
@@ -335,17 +325,17 @@ class PhoenixRetrievalModel(hk.Module):
         top_k: int,
         corpus_mask: Optional[jax.Array] = None,
     ) -> RetrievalOutput:
-        """Retrieve top-k candidates from corpus for each user.
+        """Retrieve top-k market-wide candidates from the global news corpus.
 
         Args:
-            batch: RecsysBatch containing hashes, actions, product surfaces
-            recsys_embeddings: RecsysEmbeddings containing pre-looked-up embeddings
-            corpus_embeddings: [N, D] normalized corpus candidate embeddings
-            top_k: Number of candidates to retrieve
+            batch: user state batch
+            recsys_embeddings: pre-looked-up embeddings
+            corpus_embeddings: [N, D] pre-computed normalized corpus representations
+            top_k: number of candidates to retrieve
             corpus_mask: [N] optional mask for valid corpus entries
 
         Returns:
-            RetrievalOutput containing user representation and top-k results
+            RetrievalOutput with user representation and top-k results
         """
         user_representation, _ = self.build_user_representation(batch, recsys_embeddings)
 
@@ -366,18 +356,6 @@ class PhoenixRetrievalModel(hk.Module):
         top_k: int,
         corpus_mask: Optional[jax.Array] = None,
     ) -> Tuple[jax.Array, jax.Array]:
-        """Retrieve top-k candidates from a corpus for each user.
-
-        Args:
-            user_representation: [B, D] normalized user embeddings
-            corpus_embeddings: [N, D] normalized corpus candidate embeddings
-            top_k: Number of candidates to retrieve
-            corpus_mask: [N] optional mask for valid corpus entries
-
-        Returns:
-            top_k_indices: [B, K] indices of top-k candidates
-            top_k_scores: [B, K] similarity scores of top-k candidates
-        """
         scores = jnp.matmul(user_representation, corpus_embeddings.T)
 
         if corpus_mask is not None:
@@ -386,3 +364,7 @@ class PhoenixRetrievalModel(hk.Module):
         top_k_scores, top_k_indices = jax.lax.top_k(scores, top_k)
 
         return top_k_indices, top_k_scores
+
+
+# Backward-compat alias.
+PhoenixRetrievalModel = AtlasRetrievalModel
