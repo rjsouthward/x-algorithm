@@ -1,3 +1,19 @@
+// Ledger service — in-memory news item store and gRPC serving layer.
+//
+// Domain mapping from the xAI upstream:
+//   "post" / "tweet"  →  financial news item (filing, wire story, analyst report, announcement)
+//   "author"          →  issuer or publisher (SEC filer, wire service, brokerage)
+//   "user"            →  portfolio owner / terminal user
+//   "in-network"      →  holdings-relevant (items linked to instruments in Π_u^t)
+//
+// The proto surface (InNetworkPostsService, LightPost, etc.) is inherited from the
+// upstream and kept wire-compatible. Domain-specific logic lives above this layer in
+// the Home Mixer candidate pipeline.
+//
+// TODO(deploy): Replace the Kafka topic consumed in kafka_utils with the financial
+// news event stream (SEC EDGAR, Refinitiv/LSEG Elektron, exchange announcement feeds).
+// See DEPLOY.md §Data Sources for the full list.
+
 use lazy_static::lazy_static;
 use log::{debug, info, warn};
 use std::cmp::Reverse;
@@ -330,10 +346,12 @@ impl InNetworkPostsService for ThunderServiceImpl {
     }
 }
 
-/// Score posts by recency (created_at timestamp, newer posts first)
+/// Pre-rank news items by recency before handing off to the Atlas scorer.
+///
+/// This is a lightweight recency sort — the full productive-surprise scoring
+/// (Atlas 4-head model + session reranking) runs in the Home Mixer after
+/// both Ledger and Atlas Retrieval candidates are merged.
 fn score_recent(mut light_posts: Vec<LightPost>, max_results: usize) -> Vec<LightPost> {
     light_posts.sort_unstable_by_key(|post| Reverse(post.created_at));
-
-    // Limit to max results
     light_posts.into_iter().take(max_results).collect()
 }

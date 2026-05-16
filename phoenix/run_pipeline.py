@@ -12,19 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""End-to-end retrieval + ranking pipeline from exported artifacts.
+"""End-to-end retrieval + ranking pipeline for the productive-surprise feed.
 
-Loads exported checkpoints, a pre-computed corpus, and a user action
-sequence, then runs:
-  1. Retrieval: encode user history → dot product with corpus → top-K
-  2. Ranking: score top-K candidates with per-action engagement model
+Loads exported Atlas checkpoints, a pre-computed financial news corpus, and a user
+state snapshot, then runs:
+  1. Retrieval: encode user history → dot product with corpus → top-K market-wide items
+  2. Ranking: score top-K candidates with the four Atlas heads (action, revise,
+     deep_read, redundant) and compute base score = w1·p1 + w2·p2 + w3·p3 − w4·p4
 
 Usage:
-    python run_pipeline.py \
-        --artifacts_dir ./artifacts \
-        --sequence_file ./artifacts/example_sequence.json \
-        --corpus_file ./artifacts/sports_corpus.npz \
-        --top_k_retrieval 200 \
+    python run_pipeline.py \\
+        --artifacts_dir ./artifacts \\
+        --sequence_file ./artifacts/example_sequence.json \\
+        --corpus_file ./artifacts/financial_corpus.npz \\
+        --top_k_retrieval 1300 \\
         --top_k_display 30
 
 Artifacts directory structure:
@@ -37,8 +38,42 @@ Artifacts directory structure:
             model_params.npz
             embedding_tables.npz
             config.json
-        sports_corpus.npz           (pre-computed candidate representations)
-        example_sequence.json       (user action history)
+        financial_corpus.npz        (pre-computed item representations from Atlas indexer)
+        example_sequence.json       (user state snapshot: history + portfolio + query)
+
+example_sequence.json schema:
+    {
+        "user_id": 12345,
+        "history": [
+            {
+                "item_id": <int>,           # news item ID
+                "source_id": <int>,         # publisher / issuer ID
+                "actions": {"0": 1.0, ...}, # 4-head feedback: 0=action,1=revise,2=deep_read,3=redundant
+                "ts": <unix_seconds>
+            }
+        ],
+        "portfolio": {
+            "instrument_ids": [<int>, ...],    # up to 50 instruments
+            "weights": [<float>, ...],          # normalized position weights
+            "sector_exposures": [<float>, ...]  # 11 GICS sector exposure fractions
+        },
+        "query_tokens": [<int>, ...],           # recent search token IDs (BPE)
+        "session": [
+            {
+                "item_id": <int>,
+                "source_id": <int>,
+                "depth": <int>
+            }
+        ]
+    }
+
+financial_corpus.npz keys:
+    item_ids              [N] integer item IDs
+    author_ids            [N] source/issuer integer IDs
+    candidate_representations [N, D] L2-normalized Atlas retrieval embeddings
+    instruments           [N] primary instrument ticker string (optional)
+    topics                [N] content topic tag (optional)
+    publication_ts        [N] unix timestamp (optional)
 """
 
 import argparse
@@ -54,30 +89,33 @@ import numpy as np
 from grok import TransformerConfig
 from recsys_model import (
     HashConfig,
-    PhoenixModelConfig,
-    RecsysBatch,
+    AtlasModelConfig,
+    AtlasBatch,
     RecsysEmbeddings,
+    RecsysBatch,
 )
-from recsys_retrieval_model import PhoenixRetrievalModelConfig
+from recsys_retrieval_model import AtlasRetrievalModelConfig
 from runners import load_embedding_table, load_model_params
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logging.getLogger("jax").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
-IDX_FAV = 1  # SERVER_TWEET_FAV
-IDX_REPLY = 4  # SERVER_TWEET_REPLY
-IDX_QUOTE = 5  # SERVER_TWEET_QUOTE
-IDX_RT = 6  # SERVER_TWEET_RETWEET
-IDX_DWELL = 11  # CLIENT_TWEET_RECAP_DWELLED
-IDX_VQV = 13  # CLIENT_TWEET_VIDEO_QUALITY_VIEW
+# Indices into the 4-head output vector (matches training label order)
+IDX_ACTION    = 0   # p_action   — portfolio action probability
+IDX_REVISE    = 1   # p_revise   — belief revision probability
+IDX_DEEP_READ = 2   # p_deep_read — deep structured exploration probability
+IDX_REDUNDANT = 3   # p_redundant — redundancy penalty
+
+# Default scoring weights (see README §Formal Model)
+W_ACTION    = 1.0
+W_REVISE    = 0.7
+W_DEEP_READ = 0.5
+W_REDUNDANT = 0.4
 
 
 def _hash_ids(ids, scales, biases, modulus, num_buckets):
-    """Hash IDs using the same linear congruential hash as training.
-
-    Uses numpy int64 arithmetic (wrapping overflow) to match training.
-    """
+    """Hash IDs using the same linear congruential hash as training."""
     ids = np.asarray(ids, dtype=np.int64).ravel()
     scales = np.array(scales, dtype=np.int64)
     biases = np.array(biases, dtype=np.int64)
@@ -106,13 +144,13 @@ def build_hash_functions(config):
         h = _hash_ids(item_ids, hp["item_hash_scales"], hp["item_biases"], hp["item_modulus"], iv)
         return np.where(h == 0, 0, h + pad + uv)
 
-    def hash_author(author_ids):
+    def hash_source(source_ids):
         h = _hash_ids(
-            author_ids, hp["author_hash_scales"], hp["author_biases"], hp["author_modulus"], av
+            source_ids, hp["author_hash_scales"], hp["author_biases"], hp["author_modulus"], av
         )
         return np.where(h == 0, 0, h + pad + uv + iv)
 
-    return hash_user, hash_item, hash_author
+    return hash_user, hash_item, hash_source
 
 
 def build_unified_emb_table(emb_dict, config):
@@ -151,10 +189,9 @@ def build_model_config(config, config_class):
             attn_output_multiplier=0.125,
         ),
     )
-    if config_class == PhoenixModelConfig:
-        kwargs["num_actions"] = config["num_actions"]
+    if config_class == AtlasModelConfig:
         kwargs["post_age_granularity_mins"] = config.get("post_age_granularity_mins", 60)
-    elif config_class == PhoenixRetrievalModelConfig:
+    elif config_class == AtlasRetrievalModelConfig:
         kwargs["enable_linear_proj"] = True
 
     mc = config_class(**kwargs)
@@ -162,36 +199,61 @@ def build_model_config(config, config_class):
     return mc
 
 
+def _load_portfolio(seq, portfolio_config_max=50, num_sectors=11):
+    """Extract portfolio state arrays from the sequence JSON."""
+    port = seq.get("portfolio", {})
+    instrument_ids = np.zeros(portfolio_config_max, dtype=np.int64)
+    weights = np.zeros(portfolio_config_max, dtype=np.float32)
+    sector_exposures = np.zeros(num_sectors, dtype=np.float32)
+
+    raw_ids = port.get("instrument_ids", [])[:portfolio_config_max]
+    raw_wts = port.get("weights", [])[:portfolio_config_max]
+    raw_sec = port.get("sector_exposures", [])[:num_sectors]
+
+    instrument_ids[: len(raw_ids)] = raw_ids
+    weights[: len(raw_wts)] = raw_wts
+    sector_exposures[: len(raw_sec)] = raw_sec
+
+    return instrument_ids, weights, sector_exposures
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Run retrieval + ranking pipeline")
+    parser = argparse.ArgumentParser(
+        description="Atlas retrieval + ranking pipeline for productive-surprise feed"
+    )
     parser.add_argument("--artifacts_dir", default="./artifacts")
     parser.add_argument(
         "--sequence_file",
         default=None,
-        help="Path to user action sequence JSON. Default: artifacts_dir/example_sequence.json",
+        help="Path to user state JSON. Default: artifacts_dir/example_sequence.json",
     )
     parser.add_argument(
         "--corpus_file",
         default=None,
-        help="Path to corpus NPZ. Default: artifacts_dir/sports_corpus.npz",
+        help="Path to financial corpus NPZ. Default: artifacts_dir/financial_corpus.npz",
     )
-    parser.add_argument("--top_k_retrieval", type=int, default=200)
+    parser.add_argument("--top_k_retrieval", type=int, default=1300,
+                        help="Market-wide candidates to retrieve (spec: ~1300)")
     parser.add_argument("--top_k_display", type=int, default=30)
+    parser.add_argument("--w_action",    type=float, default=W_ACTION)
+    parser.add_argument("--w_revise",    type=float, default=W_REVISE)
+    parser.add_argument("--w_deep_read", type=float, default=W_DEEP_READ)
+    parser.add_argument("--w_redundant", type=float, default=W_REDUNDANT)
     args = parser.parse_args()
 
     artifacts = args.artifacts_dir
     seq_file = args.sequence_file or os.path.join(artifacts, "example_sequence.json")
-    corpus_file = args.corpus_file or os.path.join(artifacts, "sports_corpus.npz")
+    corpus_file = args.corpus_file or os.path.join(artifacts, "financial_corpus.npz")
 
     with open(os.path.join(artifacts, "retrieval", "config.json")) as f:
         ret_cfg = json.load(f)
     with open(os.path.join(artifacts, "ranker", "config.json")) as f:
         rank_cfg = json.load(f)
 
-    emb_size = ret_cfg["emb_size"]
-    num_actions = ret_cfg["num_actions"]
+    num_actions = ret_cfg.get("num_actions", 4)  # 4 productive-surprise heads
     hist_len = ret_cfg["history_seq_len"]
     cand_len = ret_cfg["candidate_seq_len"]
+    emb_size = ret_cfg["emb_size"]
 
     log.info("Loading retrieval model...")
     ret_params = load_model_params(os.path.join(artifacts, "retrieval", "model_params.npz"))
@@ -207,15 +269,16 @@ def main():
         rank_cfg,
     )
 
-    log.info("Loading corpus...")
+    log.info("Loading financial news corpus from %s...", corpus_file)
     corpus = np.load(corpus_file, allow_pickle=True)
-    corpus_post_ids = corpus["post_ids"]
-    corpus_repr = corpus["candidate_representations"]
-    corpus_author_ids = corpus["author_ids"]
-    corpus_topics = corpus.get("topics", np.array([""] * len(corpus_post_ids)))
-    log.info("  %d posts, repr shape %s", len(corpus_post_ids), corpus_repr.shape)
+    corpus_item_ids   = corpus["item_ids"]
+    corpus_repr       = corpus["candidate_representations"]
+    corpus_source_ids = corpus["author_ids"]
+    corpus_instruments = corpus.get("instruments", np.array([""] * len(corpus_item_ids)))
+    corpus_topics      = corpus.get("topics",      np.array([""] * len(corpus_item_ids)))
+    log.info("  %d items, repr shape %s", len(corpus_item_ids), corpus_repr.shape)
 
-    log.info("Loading user sequence from %s", seq_file)
+    log.info("Loading user state from %s", seq_file)
     with open(seq_file) as f:
         seq = json.load(f)
 
@@ -223,27 +286,53 @@ def main():
     history = seq["history"]
     log.info("  User %d, %d history items", user_id, len(history))
 
-    hash_user, hash_item, hash_author = build_hash_functions(ret_cfg)
-    rank_hash_user, rank_hash_item, rank_hash_author = build_hash_functions(rank_cfg)
+    # --- Build hash functions ---
+    hash_user, hash_item, hash_source = build_hash_functions(ret_cfg)
+    rank_hash_user, rank_hash_item, rank_hash_source = build_hash_functions(rank_cfg)
 
-    history_post_ids = np.zeros(hist_len, dtype=np.uint64)
-    history_author_ids = np.zeros(hist_len, dtype=np.uint64)
-    history_actions = np.zeros((hist_len, num_actions), dtype=np.float32)
+    # --- Encode history ---
+    history_item_ids   = np.zeros(hist_len, dtype=np.uint64)
+    history_source_ids = np.zeros(hist_len, dtype=np.uint64)
+    history_actions    = np.zeros((hist_len, num_actions), dtype=np.float32)
 
     for i, item in enumerate(history[:hist_len]):
-        history_post_ids[i] = item["post_id"]
-        history_author_ids[i] = item["author_id"]
+        history_item_ids[i]   = item["item_id"]
+        history_source_ids[i] = item.get("source_id", 0)
         for act_idx_str, act_val in item.get("actions", {}).items():
             idx = int(act_idx_str)
             if idx < num_actions:
                 history_actions[i, idx] = float(act_val)
 
-    user_hashes = hash_user(np.array([user_id], dtype=np.uint64))
-    hist_post_h = hash_item(history_post_ids).reshape(1, hist_len, -1)
-    hist_author_h = hash_author(history_author_ids).reshape(1, hist_len, -1)
+    user_hashes     = hash_user(np.array([user_id], dtype=np.uint64))
+    hist_item_h     = hash_item(history_item_ids).reshape(1, hist_len, -1)
+    hist_source_h   = hash_source(history_source_ids).reshape(1, hist_len, -1)
 
+    # --- Portfolio state ---
+    portfolio_instrument_ids, portfolio_weights, portfolio_sector_exposures = _load_portfolio(seq)
+
+    # --- Query tokens ---
+    query_cfg_len = ret_cfg.get("query_seq_len", 32)
+    raw_query_tokens = seq.get("query_tokens", [])[:query_cfg_len]
+    query_tokens = np.zeros(query_cfg_len, dtype=np.int32)
+    query_tokens[: len(raw_query_tokens)] = raw_query_tokens
+
+    # --- Session graph ---
+    session_cfg_len = ret_cfg.get("session_seq_len", 32)
+    raw_session = seq.get("session", [])[:session_cfg_len]
+    session_item_ids  = np.zeros(session_cfg_len, dtype=np.uint64)
+    session_src_ids   = np.zeros(session_cfg_len, dtype=np.uint64)
+    session_depths    = np.zeros(session_cfg_len, dtype=np.int32)
+    for i, node in enumerate(raw_session):
+        session_item_ids[i]  = node.get("item_id", 0)
+        session_src_ids[i]   = node.get("source_id", 0)
+        session_depths[i]    = min(node.get("depth", 0), 31)
+    session_item_h   = hash_item(session_item_ids).reshape(1, session_cfg_len, -1)
+
+    # ---------------------------------------------------------------
+    # Step 1: Retrieval — user representation → top-K market-wide items
+    # ---------------------------------------------------------------
     log.info("Running retrieval...")
-    ret_model_config = build_model_config(ret_cfg, PhoenixRetrievalModelConfig)
+    ret_model_config = build_model_config(ret_cfg, AtlasRetrievalModelConfig)
 
     N_neg = 64
 
@@ -278,115 +367,152 @@ def main():
     ret_fn = hk.without_apply_rng(hk.transform(ret_forward))
 
     C = cand_len
-    batch = RecsysBatch(
+    ret_batch = RecsysBatch(
         user_hashes=jnp.asarray(user_hashes),
-        history_post_hashes=jnp.asarray(hist_post_h),
-        history_author_hashes=jnp.asarray(hist_author_h),
+        history_post_hashes=jnp.asarray(hist_item_h),
+        history_author_hashes=jnp.asarray(hist_source_h),
         history_actions=jnp.asarray(history_actions.reshape(1, hist_len, num_actions)),
         history_product_surface=jnp.zeros((1, hist_len), dtype=jnp.int32),
         candidate_post_hashes=jnp.zeros((1, C, 2), dtype=jnp.int32),
         candidate_author_hashes=jnp.zeros((1, C, 2), dtype=jnp.int32),
         candidate_product_surface=jnp.zeros((1, C), dtype=jnp.int32),
     )
-    emb_batch = RecsysEmbeddings(
+    ret_emb_batch = RecsysEmbeddings(
         user_embeddings=jnp.asarray(ret_emb[user_hashes]),
-        history_post_embeddings=jnp.asarray(ret_emb[hist_post_h]),
+        history_post_embeddings=jnp.asarray(ret_emb[hist_item_h]),
         candidate_post_embeddings=jnp.zeros((1, C, 2, emb_size)),
-        history_author_embeddings=jnp.asarray(ret_emb[hist_author_h]),
+        history_author_embeddings=jnp.asarray(ret_emb[hist_source_h]),
         candidate_author_embeddings=jnp.zeros((1, C, 2, emb_size)),
     )
     dummy_gn = jnp.zeros((1, N_neg, 2, emb_size))
-    user_repr = ret_fn.apply(ret_params, batch, emb_batch, dummy_gn, dummy_gn)
+    user_repr = ret_fn.apply(ret_params, ret_batch, ret_emb_batch, dummy_gn, dummy_gn)
     log.info("  User repr norm=%.4f", float(jnp.linalg.norm(user_repr)))
 
-    TOP_K = min(args.top_k_retrieval, len(corpus_post_ids))
+    TOP_K = min(args.top_k_retrieval, len(corpus_item_ids))
     scores = corpus_repr @ np.asarray(user_repr[0])
     top_idx = np.argpartition(scores, -TOP_K)[-TOP_K:]
     top_idx = top_idx[np.argsort(-scores[top_idx])]
-    ret_post_ids = corpus_post_ids[top_idx]
-    ret_author_ids = corpus_author_ids[top_idx]
-    ret_scores = scores[top_idx]
-    ret_topics = [str(corpus_topics[i]) for i in top_idx]
+    ret_item_ids   = corpus_item_ids[top_idx]
+    ret_source_ids = corpus_source_ids[top_idx]
+    ret_scores     = scores[top_idx]
+    ret_instruments = [str(corpus_instruments[i]) for i in top_idx]
+    ret_topics      = [str(corpus_topics[i]) for i in top_idx]
     log.info("  Retrieved %d (score range: %.4f - %.4f)", TOP_K, ret_scores[-1], ret_scores[0])
 
-    log.info("Ranking %d candidates...", TOP_K)
-    rank_model_config = build_model_config(rank_cfg, PhoenixModelConfig)
+    # ---------------------------------------------------------------
+    # Step 2: Ranking — Atlas 4-head scoring
+    # ---------------------------------------------------------------
+    log.info("Ranking %d candidates with Atlas 4-head model...", TOP_K)
+    rank_model_config = build_model_config(rank_cfg, AtlasModelConfig)
+
+    rank_hist_len   = rank_cfg["history_seq_len"]
+    rank_user_h     = rank_hash_user(np.array([user_id], dtype=np.uint64))
+    rank_hist_item_h   = rank_hash_item(history_item_ids).reshape(1, rank_hist_len, -1)
+    rank_hist_source_h = rank_hash_source(history_source_ids).reshape(1, rank_hist_len, -1)
+
+    # Portfolio arrays (shared across batches)
+    port_ids_j  = jnp.asarray(portfolio_instrument_ids.reshape(1, -1))
+    port_wts_j  = jnp.asarray(portfolio_weights.reshape(1, -1))
+    port_sec_j  = jnp.asarray(portfolio_sector_exposures.reshape(1, -1))
+    query_tok_j = jnp.asarray(query_tokens.reshape(1, -1))
+    sess_item_j = jnp.asarray(session_item_h)
+    sess_dep_j  = jnp.asarray(session_depths.reshape(1, -1))
 
     def rank_forward(b, e):
         return rank_model_config.make()(b, e)
 
     rank_fn = hk.without_apply_rng(hk.transform(rank_forward))
 
-    rank_user_h = rank_hash_user(np.array([user_id], dtype=np.uint64))
-    rank_hist_post_h = rank_hash_item(history_post_ids).reshape(1, hist_len, -1)
-    rank_hist_author_h = rank_hash_author(history_author_ids).reshape(1, hist_len, -1)
-
     all_probs = []
     for i in range(0, TOP_K, cand_len):
         j = min(i + cand_len, TOP_K)
         cs = j - i
-        cph = rank_hash_item(ret_post_ids[i:j]).reshape(1, cs, -1)
-        cah = rank_hash_author(ret_author_ids[i:j]).reshape(1, cs, -1)
+        cih = rank_hash_item(ret_item_ids[i:j]).reshape(1, cs, -1)
+        csh = rank_hash_source(ret_source_ids[i:j]).reshape(1, cs, -1)
         if cs < cand_len:
-            cph = np.pad(cph, ((0, 0), (0, cand_len - cs), (0, 0)))
-            cah = np.pad(cah, ((0, 0), (0, cand_len - cs), (0, 0)))
-        rb = RecsysBatch(
+            cih = np.pad(cih, ((0, 0), (0, cand_len - cs), (0, 0)))
+            csh = np.pad(csh, ((0, 0), (0, cand_len - cs), (0, 0)))
+
+        rb = AtlasBatch(
             user_hashes=jnp.asarray(rank_user_h),
-            history_post_hashes=jnp.asarray(rank_hist_post_h),
-            history_author_hashes=jnp.asarray(rank_hist_author_h),
-            history_actions=jnp.asarray(history_actions.reshape(1, hist_len, num_actions)),
-            history_product_surface=jnp.zeros((1, hist_len), dtype=jnp.int32),
-            candidate_post_hashes=jnp.asarray(cph),
-            candidate_author_hashes=jnp.asarray(cah),
+            history_item_hashes=jnp.asarray(rank_hist_item_h),
+            history_source_hashes=jnp.asarray(rank_hist_source_h),
+            history_actions=jnp.asarray(history_actions.reshape(1, rank_hist_len, num_actions)),
+            history_product_surface=jnp.zeros((1, rank_hist_len), dtype=jnp.int32),
+            candidate_item_hashes=jnp.asarray(cih),
+            candidate_source_hashes=jnp.asarray(csh),
             candidate_product_surface=jnp.zeros((1, cand_len), dtype=jnp.int32),
+            portfolio_instrument_ids=port_ids_j,
+            portfolio_weights=port_wts_j,
+            portfolio_sector_exposures=port_sec_j,
+            query_tokens=query_tok_j,
+            session_item_hashes=sess_item_j,
+            session_depths=sess_dep_j,
         )
         re = RecsysEmbeddings(
             user_embeddings=jnp.asarray(rank_emb[rank_user_h]),
-            history_post_embeddings=jnp.asarray(rank_emb[rank_hist_post_h]),
-            candidate_post_embeddings=jnp.asarray(rank_emb[cph]),
-            history_author_embeddings=jnp.asarray(rank_emb[rank_hist_author_h]),
-            candidate_author_embeddings=jnp.asarray(rank_emb[cah]),
+            history_post_embeddings=jnp.asarray(rank_emb[rank_hist_item_h]),
+            candidate_post_embeddings=jnp.asarray(rank_emb[cih]),
+            history_author_embeddings=jnp.asarray(rank_emb[rank_hist_source_h]),
+            candidate_author_embeddings=jnp.asarray(rank_emb[csh]),
         )
         out = rank_fn.apply(rank_params, rb, re)
-        probs = jax.nn.sigmoid(out.logits)
-        all_probs.append(np.asarray(probs[0, :cs, :]))
 
-    all_probs = np.concatenate(all_probs)
+        # Stack [B, C, 4] from individual head probabilities
+        probs = np.stack(
+            [
+                np.asarray(out.p_action[0, :cs]),
+                np.asarray(out.p_revise[0, :cs]),
+                np.asarray(out.p_deep_read[0, :cs]),
+                np.asarray(out.p_redundant[0, :cs]),
+            ],
+            axis=-1,
+        )
+        all_probs.append(probs)
+
+    all_probs = np.concatenate(all_probs, axis=0)  # [TOP_K, 4]
+
+    # Base score: w1·p_action + w2·p_revise + w3·p_deep_read − w4·p_redundant
     weighted = (
-        all_probs[:, IDX_FAV] * 1.0
-        + all_probs[:, IDX_REPLY] * 0.5
-        + all_probs[:, IDX_RT] * 0.3
-        + all_probs[:, IDX_DWELL] * 0.2
+        all_probs[:, IDX_ACTION]    * args.w_action
+        + all_probs[:, IDX_REVISE]    * args.w_revise
+        + all_probs[:, IDX_DEEP_READ] * args.w_deep_read
+        - all_probs[:, IDX_REDUNDANT] * args.w_redundant
     )
     ranked = np.argsort(-weighted)
 
     DISPLAY = min(args.top_k_display, TOP_K)
-    print("\n" + "=" * 120)
-    print(f"PIPELINE RESULTS — User {user_id}")
-    print(f"History: {len(history)} items | Corpus: {len(corpus_post_ids)} posts")
-    print(f"Retrieved top {TOP_K} → Ranked by engagement model")
-    print("=" * 120)
+    print("\n" + "=" * 130)
+    print(f"PRODUCTIVE SURPRISE FEED — User {user_id}")
+    print(f"History: {len(history)} items | Corpus: {len(corpus_item_ids)} items")
+    print(f"Retrieved top {TOP_K} market-wide → Ranked by Atlas 4-head model")
+    print(f"Weights: w_action={args.w_action}, w_revise={args.w_revise}, "
+          f"w_deep_read={args.w_deep_read}, w_redundant={args.w_redundant}")
+    print("=" * 130)
     print(
-        f"{'Rank':<5} {'Score':<8} {'Ret':<7} {'Fav':<7} {'Reply':<7} "
-        f"{'RT':<7} {'Dwell':<7} {'VQV':<7} {'Topics':<30} Post URL"
+        f"{'Rank':<5} {'Score':<8} {'Ret':<7} {'p_act':<7} {'p_rev':<7} "
+        f"{'p_dr':<7} {'p_red':<7} {'Instrument':<14} {'Topic':<28} ItemID"
     )
-    print("-" * 120)
+    print("-" * 130)
 
     for rank, idx in enumerate(ranked[:DISPLAY]):
-        pid = int(ret_post_ids[idx])
+        iid = int(ret_item_ids[idx])
         print(
             f"{rank+1:<5} {float(weighted[idx]):<8.4f} {float(ret_scores[idx]):<7.4f} "
-            f"{float(all_probs[idx, IDX_FAV]):<7.4f} {float(all_probs[idx, IDX_REPLY]):<7.4f} "
-            f"{float(all_probs[idx, IDX_RT]):<7.4f} {float(all_probs[idx, IDX_DWELL]):<7.4f} "
-            f"{float(all_probs[idx, IDX_VQV]):<7.4f} {ret_topics[idx][:28]:<30} "
-            f"https://x.com/a/status/{pid}"
+            f"{float(all_probs[idx, IDX_ACTION]):<7.4f} "
+            f"{float(all_probs[idx, IDX_REVISE]):<7.4f} "
+            f"{float(all_probs[idx, IDX_DEEP_READ]):<7.4f} "
+            f"{float(all_probs[idx, IDX_REDUNDANT]):<7.4f} "
+            f"{ret_instruments[idx][:12]:<14} "
+            f"{ret_topics[idx][:26]:<28} "
+            f"{iid}"
         )
 
     print(
-        f"\nWeighted score range: "
+        f"\nBase score range: "
         f"[{float(weighted[ranked[-1]]):.4f}, {float(weighted[ranked[0]]):.4f}]"
     )
-    print("=" * 120)
+    print("=" * 130)
 
 
 if __name__ == "__main__":
